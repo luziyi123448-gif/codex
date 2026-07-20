@@ -228,20 +228,32 @@ impl TurnRequestProcessor {
                     let _ = completed_rx.changed().await;
                 }
                 TurnStartDedupClaim::Leader(completed_tx) => {
-                    let result = self
-                        .turn_start_inner(
-                            request_id,
-                            params,
-                            app_server_client_name,
-                            app_server_client_version,
-                            /*supports_openai_form_elicitation*/
-                            supports_openai_form_elicitation,
-                        )
+                    let processor = self.clone();
+                    let (result_tx, result_rx) = oneshot::channel();
+                    tokio::spawn(
+                        async move {
+                            let result = processor
+                                .turn_start_inner(
+                                    request_id,
+                                    params,
+                                    app_server_client_name,
+                                    app_server_client_version,
+                                    /*supports_openai_form_elicitation*/
+                                    supports_openai_form_elicitation,
+                                )
+                                .await
+                                .map(|response| response.turn);
+                            processor
+                                .complete_turn_start_dedup(dedup_key, result.clone(), completed_tx)
+                                .await;
+                            let _ = result_tx.send(result);
+                        }
+                        .in_current_span(),
+                    );
+                    return result_rx
                         .await
-                        .map(|response| response.turn);
-                    self.complete_turn_start_dedup(dedup_key, result.clone(), completed_tx)
-                        .await;
-                    return result.map(|turn| Some(TurnStartResponse { turn }.into()));
+                        .map_err(|_| internal_error("turn/start idempotency task stopped"))?
+                        .map(|turn| Some(TurnStartResponse { turn }.into()));
                 }
             }
         }

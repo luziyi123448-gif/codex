@@ -3526,11 +3526,32 @@ impl ThreadRequestProcessor {
                             // stored thread before starting the replacement session.
                             return Ok(RunningThreadResumeResult::NotRunning(None));
                         }
-                        ThreadShutdownResult::SubmitFailed => {
-                            warn!("failed to submit Shutdown to thread {existing_thread_id}");
-                        }
-                        ThreadShutdownResult::TimedOut => {
-                            warn!("thread {existing_thread_id} shutdown timed out");
+                        ThreadShutdownResult::SubmitFailed | ThreadShutdownResult::TimedOut => {
+                            warn!(
+                                "thread {existing_thread_id} shutdown did not complete; keeping it fenced until termination"
+                            );
+                            self.pending_thread_unloads
+                                .lock()
+                                .await
+                                .insert(existing_thread_id);
+                            self.thread_state_manager
+                                .remove_thread_state(existing_thread_id)
+                                .await;
+                            let thread_manager = self.thread_manager.clone();
+                            let outgoing = self.outgoing.clone();
+                            let pending_thread_unloads = self.pending_thread_unloads.clone();
+                            let thread_watch_manager = self.thread_watch_manager.clone();
+                            tokio::spawn(async move {
+                                existing_thread.wait_until_terminated().await;
+                                finalize_idle_thread_unload(
+                                    thread_manager.as_ref(),
+                                    outgoing.as_ref(),
+                                    pending_thread_unloads.as_ref(),
+                                    &thread_watch_manager,
+                                    existing_thread_id,
+                                )
+                                .await;
+                            });
                             return Err(thread_draining_error(existing_thread_id));
                         }
                     }

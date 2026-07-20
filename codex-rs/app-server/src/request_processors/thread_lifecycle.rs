@@ -434,14 +434,22 @@ pub(super) async fn ensure_listener_task_running(
 }
 
 pub(super) async fn wait_for_thread_shutdown(thread: &Arc<CodexThread>) -> ThreadShutdownResult {
-    match tokio::time::timeout(thread_shutdown_timeout(), thread.shutdown_and_wait()).await {
-        Ok(Ok(())) => ThreadShutdownResult::Complete,
-        Ok(Err(_)) => ThreadShutdownResult::SubmitFailed,
+    if thread.submit(Op::Shutdown).await.is_err() {
+        return ThreadShutdownResult::SubmitFailed;
+    }
+    let shutdown_timeout = thread_shutdown_timeout();
+    // A zero test timeout deterministically exercises the draining path even if termination and
+    // the timer become ready in the same scheduler tick.
+    if shutdown_timeout.is_zero() {
+        return ThreadShutdownResult::TimedOut;
+    }
+    match tokio::time::timeout(shutdown_timeout, thread.wait_until_terminated()).await {
+        Ok(()) => ThreadShutdownResult::Complete,
         Err(_) => ThreadShutdownResult::TimedOut,
     }
 }
 
-async fn finalize_idle_thread_unload(
+pub(super) async fn finalize_idle_thread_unload(
     thread_manager: &ThreadManager,
     outgoing: &OutgoingMessageSender,
     pending_thread_unloads: &Mutex<HashSet<ThreadId>>,
@@ -497,8 +505,19 @@ pub(super) async fn unload_thread_without_subscribers(
                 .await;
             }
             ThreadShutdownResult::SubmitFailed => {
-                pending_thread_unloads.lock().await.remove(&thread_id);
                 warn!("failed to submit Shutdown to thread {thread_id}");
+                // A send failure means the submission receiver has closed. Keep the thread
+                // fenced until its loop future has observed that closure, then remove the stale
+                // manager entry instead of making the dead instance addressable again.
+                thread.wait_until_terminated().await;
+                finalize_idle_thread_unload(
+                    thread_manager.as_ref(),
+                    outgoing.as_ref(),
+                    pending_thread_unloads.as_ref(),
+                    &thread_watch_manager,
+                    thread_id,
+                )
+                .await;
             }
             ThreadShutdownResult::TimedOut => {
                 warn!(
