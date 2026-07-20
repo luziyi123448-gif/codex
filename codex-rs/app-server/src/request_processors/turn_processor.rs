@@ -14,9 +14,27 @@ use codex_skills::system_cache_root_dir;
 
 use crate::image_url::REMOTE_IMAGE_URL_ERROR;
 use crate::image_url::is_remote_image_url;
+use crate::thread_state::TurnStartAck;
 
 const DIRECT_INPUT_TO_MULTI_AGENT_V2_SUBAGENT_ERROR: &str =
     "direct app-server input is not allowed for multi-agent v2 sub-agents";
+const MAX_CLIENT_MESSAGE_DEDUP_ENTRIES: usize = 4_096;
+
+#[derive(Default)]
+struct TurnStartDedupState {
+    entries: HashMap<(ThreadId, String), TurnStartDedupEntry>,
+}
+
+enum TurnStartDedupEntry {
+    Pending(watch::Sender<bool>),
+    Complete(Result<Turn, JSONRPCErrorError>),
+}
+
+enum TurnStartDedupClaim {
+    Leader(watch::Sender<bool>),
+    Follower(watch::Receiver<bool>),
+    Complete(Result<Turn, JSONRPCErrorError>),
+}
 
 /// Mirrors the direct-input policy in both request validation and thread capability responses.
 pub(super) fn can_accept_direct_input(
@@ -97,6 +115,7 @@ pub(crate) struct TurnRequestProcessor {
     thread_watch_manager: ThreadWatchManager,
     thread_list_state_permit: Arc<Semaphore>,
     skills_watcher: Arc<SkillsWatcher>,
+    turn_start_dedup: Arc<Mutex<TurnStartDedupState>>,
 }
 
 fn map_additional_context(
@@ -168,6 +187,7 @@ impl TurnRequestProcessor {
             thread_watch_manager,
             thread_list_state_permit,
             skills_watcher,
+            turn_start_dedup: Arc::new(Mutex::new(TurnStartDedupState::default())),
         }
     }
 
@@ -180,15 +200,51 @@ impl TurnRequestProcessor {
         supports_openai_form_elicitation: bool,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         validate_user_input_image_urls(&params.input)?;
-        self.turn_start_inner(
-            request_id,
-            params,
-            app_server_client_name,
-            app_server_client_version,
-            /*supports_openai_form_elicitation*/ supports_openai_form_elicitation,
-        )
-        .await
-        .map(|response| Some(response.into()))
+        let Some(client_user_message_id) = params.client_user_message_id.clone() else {
+            return self
+                .turn_start_inner(
+                    request_id,
+                    params,
+                    app_server_client_name,
+                    app_server_client_version,
+                    /*supports_openai_form_elicitation*/ supports_openai_form_elicitation,
+                )
+                .await
+                .map(|response| Some(response.into()));
+        };
+        if client_user_message_id.is_empty() {
+            return Err(invalid_request("clientUserMessageId must not be empty"));
+        }
+        let thread_id = ThreadId::from_string(&params.thread_id)
+            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let dedup_key = (thread_id, client_user_message_id);
+
+        loop {
+            match self.claim_turn_start_dedup(dedup_key.clone()).await? {
+                TurnStartDedupClaim::Complete(result) => {
+                    return result.map(|turn| Some(TurnStartResponse { turn }.into()));
+                }
+                TurnStartDedupClaim::Follower(mut completed_rx) => {
+                    let _ = completed_rx.changed().await;
+                }
+                TurnStartDedupClaim::Leader(completed_tx) => {
+                    let result = self
+                        .turn_start_inner(
+                            request_id,
+                            params,
+                            app_server_client_name,
+                            app_server_client_version,
+                            /*supports_openai_form_elicitation*/
+                            supports_openai_form_elicitation,
+                        )
+                        .await
+                        .map(|response| response.turn);
+                    self.complete_turn_start_dedup(dedup_key, result.clone(), completed_tx)
+                        .await;
+                    return result.map(|turn| Some(TurnStartResponse { turn }.into()));
+                }
+            }
+        }
     }
 
     pub(crate) async fn thread_inject_items(
@@ -324,11 +380,24 @@ impl TurnRequestProcessor {
         let thread_id = ThreadId::from_string(thread_id)
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
 
+        if self
+            .pending_thread_unloads
+            .lock()
+            .await
+            .contains(&thread_id)
+        {
+            return Err(thread_draining_error(thread_id));
+        }
+
         let thread = self
             .thread_manager
             .get_thread(thread_id)
             .await
             .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
+
+        if thread.is_closing() {
+            return Err(thread_draining_error(thread_id));
+        }
 
         Ok((thread_id, thread))
     }
@@ -484,6 +553,10 @@ impl TurnRequestProcessor {
                 .inspect_err(|error| {
                     self.track_error_response(&request_id, error, /*error_type*/ None);
                 })?;
+        let mut turn_start_ack_rx = self
+            .thread_state_manager
+            .subscribe_turn_start_ack(thread_id)
+            .await;
         self.ensure_direct_input_allowed(&request_id, thread.as_ref())
             .await?;
         if let Err(error) = Self::validate_v2_input_limit(&params.input) {
@@ -579,7 +652,10 @@ impl TurnRequestProcessor {
             )
             .await
             .map_err(|err| {
-                let error = internal_error(format!("failed to start turn: {err}"));
+                let error = match err {
+                    CodexErr::ThreadClosing => thread_draining_error(thread_id),
+                    err => internal_error(format!("failed to start turn: {err}")),
+                };
                 self.track_error_response(&request_id, &error, /*error_type*/ None);
                 error
             })?;
@@ -602,18 +678,112 @@ impl TurnRequestProcessor {
         self.outgoing
             .record_request_turn_id(&request_id, &turn_id)
             .await;
-        let turn = Turn {
-            id: turn_id,
-            items: vec![],
-            items_view: TurnItemsView::NotLoaded,
-            error: None,
-            status: TurnStatus::InProgress,
-            started_at: None,
-            completed_at: None,
-            duration_ms: None,
-        };
+        let mut turn = Self::wait_for_turn_start_ack(&mut turn_start_ack_rx, &turn_id).await?;
+        // Keep the established turn/start response projection while sourcing its lifecycle fields
+        // from the real persisted TurnStarted event.
+        turn.items.clear();
+        turn.items_view = TurnItemsView::NotLoaded;
 
         Ok(TurnStartResponse { turn })
+    }
+
+    async fn claim_turn_start_dedup(
+        &self,
+        key: (ThreadId, String),
+    ) -> Result<TurnStartDedupClaim, JSONRPCErrorError> {
+        let mut state = self.turn_start_dedup.lock().await;
+        if let Some(entry) = state.entries.get(&key) {
+            return Ok(match entry {
+                TurnStartDedupEntry::Pending(tx) => TurnStartDedupClaim::Follower(tx.subscribe()),
+                TurnStartDedupEntry::Complete(result) => {
+                    TurnStartDedupClaim::Complete(result.clone())
+                }
+            });
+        }
+        if state.entries.len() >= MAX_CLIENT_MESSAGE_DEDUP_ENTRIES {
+            return Err(invalid_request(format!(
+                "clientUserMessageId deduplication capacity of {MAX_CLIENT_MESSAGE_DEDUP_ENTRIES} was reached for this runtime instance"
+            )));
+        }
+        let (completed_tx, _completed_rx) = watch::channel(false);
+        state
+            .entries
+            .insert(key, TurnStartDedupEntry::Pending(completed_tx.clone()));
+        Ok(TurnStartDedupClaim::Leader(completed_tx))
+    }
+
+    async fn complete_turn_start_dedup(
+        &self,
+        key: (ThreadId, String),
+        result: Result<Turn, JSONRPCErrorError>,
+        completed_tx: watch::Sender<bool>,
+    ) {
+        let retain = result
+            .as_ref()
+            .map(|_| true)
+            .unwrap_or_else(Self::turn_submission_was_accepted);
+        let mut state = self.turn_start_dedup.lock().await;
+        if retain {
+            state
+                .entries
+                .insert(key, TurnStartDedupEntry::Complete(result));
+        } else {
+            state.entries.remove(&key);
+        }
+        drop(state);
+        completed_tx.send_replace(true);
+    }
+
+    fn accepted_turn_start_error(message: impl Into<String>) -> JSONRPCErrorError {
+        let mut error = internal_error(message);
+        error.data = Some(serde_json::json!({
+            "turn_submission_accepted": true,
+        }));
+        error
+    }
+
+    fn turn_submission_was_accepted(error: &JSONRPCErrorError) -> bool {
+        error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("turn_submission_accepted"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    async fn wait_for_turn_start_ack(
+        turn_start_ack_rx: &mut watch::Receiver<Option<TurnStartAck>>,
+        turn_id: &str,
+    ) -> Result<Turn, JSONRPCErrorError> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(ack) = turn_start_ack_rx.borrow_and_update().clone() {
+                    match ack {
+                        TurnStartAck::Started(turn) if turn.id == turn_id => return Ok(turn),
+                        TurnStartAck::Failed {
+                            turn_id: failed_turn_id,
+                            message,
+                        } if failed_turn_id == turn_id => {
+                            return Err(Self::accepted_turn_start_error(format!(
+                                "turn failed before durable start acknowledgement: {message}"
+                            )));
+                        }
+                        TurnStartAck::Started(_) | TurnStartAck::Failed { .. } => {}
+                    }
+                }
+                turn_start_ack_rx.changed().await.map_err(|_| {
+                    Self::accepted_turn_start_error(
+                        "thread listener closed before durable turn start acknowledgement",
+                    )
+                })?;
+            }
+        })
+        .await
+        .map_err(|_| {
+            Self::accepted_turn_start_error(
+                "timed out waiting for durable turn start acknowledgement",
+            )
+        })?
     }
 
     async fn build_environment_override(

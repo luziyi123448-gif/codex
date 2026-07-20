@@ -220,6 +220,10 @@ impl CodexThread {
         self.io.session_loop_termination.clone().await;
     }
 
+    pub fn is_closing(&self) -> bool {
+        self.io.is_closing()
+    }
+
     pub(crate) async fn emit_thread_resume_lifecycle(&self) {
         for contributor in self
             .session

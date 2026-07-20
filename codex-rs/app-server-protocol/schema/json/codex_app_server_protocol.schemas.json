@@ -3035,6 +3035,10 @@
           "description": "Operating system for the running app-server target, for example `\"macos\"`, `\"linux\"`, or `\"windows\"`.",
           "type": "string"
         },
+        "runtimeInstanceId": {
+          "description": "Unique identifier for this running app-server process. A changed value marks a new idempotency scope for `clientUserMessageId`.",
+          "type": "string"
+        },
         "userAgent": {
           "type": "string"
         }
@@ -3043,6 +3047,7 @@
         "codexHome",
         "platformFamily",
         "platformOs",
+        "runtimeInstanceId",
         "userAgent"
       ],
       "title": "InitializeResponse",

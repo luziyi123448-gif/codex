@@ -63,6 +63,9 @@ pub struct InitializeCapabilities {
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResponse {
     pub user_agent: String,
+    /// Unique identifier for this running app-server process. A changed value
+    /// marks a new idempotency scope for `clientUserMessageId`.
+    pub runtime_instance_id: String,
     /// Absolute path to the server's $CODEX_HOME directory.
     pub codex_home: AbsolutePathBuf,
     /// Platform family for the running app-server target, for example

@@ -35,6 +35,10 @@ use codex_exec_server::ExecBackend;
 use codex_exec_server::ExecEnvPolicy;
 use codex_exec_server::ExecParams;
 use codex_exec_server::ExecProcess;
+#[cfg(windows)]
+use codex_exec_server::WindowsJob;
+#[cfg(windows)]
+use codex_exec_server::taskkill_process_tree;
 use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
@@ -215,6 +219,7 @@ struct LocalProcessTerminator {
 #[cfg(windows)]
 struct LocalProcessTerminator {
     pid: u32,
+    job: Option<WindowsJob>,
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -313,8 +318,18 @@ impl LocalProcessTerminator {
         }
         #[cfg(windows)]
         {
+            let job = match WindowsJob::assign_process(process_group_id) {
+                Ok(job) => Some(job),
+                Err(error) => {
+                    warn!(
+                        "Failed to assign MCP process {process_group_id} to a Job Object: {error}"
+                    );
+                    None
+                }
+            };
             Self {
                 pid: process_group_id,
+                job,
             }
         }
         #[cfg(not(any(unix, windows)))]
@@ -346,15 +361,23 @@ impl LocalProcessTerminator {
 
     #[cfg(windows)]
     fn terminate(&self) {
-        let _ = std::process::Command::new("taskkill")
-            .arg("/PID")
-            .arg(self.pid.to_string())
-            .arg("/T")
-            .arg("/F")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Some(job) = self.job.as_ref() {
+            match job.terminate() {
+                Ok(()) => return,
+                Err(error) => {
+                    warn!(
+                        "Failed to terminate MCP process Job Object {}: {error}",
+                        self.pid
+                    );
+                }
+            }
+        }
+        if let Err(error) = taskkill_process_tree(self.pid) {
+            warn!(
+                "Failed to run taskkill fallback for MCP process {}: {error}",
+                self.pid
+            );
+        }
     }
 
     #[cfg(not(any(unix, windows)))]

@@ -383,6 +383,11 @@ async fn turn_start_additional_context_flows_to_model_input() -> Result<()> {
     .await??;
     timeout(
         DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/started"),
+    )
+    .await??;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
         mcp.read_stream_until_notification_message("turn/completed"),
     )
     .await??;
@@ -534,11 +539,26 @@ async fn turn_start_emits_user_message_item_with_text_elements() -> Result<()> {
             ..Default::default()
         })
         .await?;
-    timeout(
+    let turn_resp: JSONRPCResponse = timeout(
         DEFAULT_READ_TIMEOUT,
         mcp.read_stream_until_response_message(RequestId::Integer(turn_req)),
     )
     .await??;
+    let TurnStartResponse { turn: first_turn } = to_response::<TurnStartResponse>(turn_resp)?;
+    assert!(first_turn.started_at.is_some());
+    let started_notification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/started"),
+    )
+    .await??;
+    let started: TurnStartedNotification = serde_json::from_value(
+        started_notification
+            .params
+            .expect("turn/started notification params"),
+    )?;
+    assert_eq!(started.turn.id, first_turn.id);
+    assert_eq!(started.turn.status, first_turn.status);
+    assert_eq!(started.turn.started_at, first_turn.started_at);
 
     let user_message_item = timeout(DEFAULT_READ_TIMEOUT, async {
         loop {
@@ -564,7 +584,7 @@ async fn turn_start_emits_user_message_item_with_text_elements() -> Result<()> {
                 content,
                 vec![V2UserInput::Text {
                     text: "Hello".to_string(),
-                    text_elements,
+                    text_elements: text_elements.clone(),
                 }]
             );
         }
@@ -576,6 +596,43 @@ async fn turn_start_emits_user_message_item_with_text_elements() -> Result<()> {
         mcp.read_stream_until_notification_message("turn/completed"),
     )
     .await??;
+
+    let duplicate_turn_req = mcp
+        .send_turn_start_request(TurnStartParams {
+            thread_id: thread.id,
+            client_user_message_id: Some("client-message-1".to_string()),
+            input: vec![V2UserInput::Text {
+                text: "Hello".to_string(),
+                text_elements: text_elements.clone(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    let duplicate_turn_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_response_message(RequestId::Integer(duplicate_turn_req)),
+    )
+    .await??;
+    let TurnStartResponse {
+        turn: duplicate_turn,
+    } = to_response::<TurnStartResponse>(duplicate_turn_resp)?;
+    assert_eq!(duplicate_turn, first_turn);
+    assert!(
+        timeout(
+            std::time::Duration::from_millis(250),
+            mcp.read_stream_until_notification_message("turn/started"),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .expect("failed to fetch received requests")
+            .len(),
+        1
+    );
 
     Ok(())
 }

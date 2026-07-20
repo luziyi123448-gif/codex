@@ -1,5 +1,3 @@
-#[cfg(windows)]
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -22,6 +20,11 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::debug;
 use tracing::warn;
+
+#[cfg(windows)]
+use crate::WindowsJob;
+#[cfg(windows)]
+use crate::taskkill_process_tree;
 
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncReadExt;
@@ -109,18 +112,119 @@ impl Drop for StdioTransportHandle {
 }
 
 fn spawn_stdio_child_supervisor(mut child_process: Child, mut terminate_rx: watch::Receiver<bool>) {
-    let process_group_id = child_process.id();
+    let mut process_tree = StdioProcessTree::new(child_process.id());
     tokio::spawn(async move {
         tokio::select! {
             result = child_process.wait() => {
                 log_stdio_child_wait_result(result);
-                kill_process_tree(&mut child_process, process_group_id);
+                process_tree.cleanup_after_parent_exit();
             }
             () = wait_for_stdio_termination(&mut terminate_rx) => {
-                terminate_stdio_child(&mut child_process, process_group_id).await;
+                terminate_stdio_child(&mut child_process, &mut process_tree).await;
             }
         }
     });
+}
+
+struct StdioProcessTree {
+    process_group_id: Option<u32>,
+    #[cfg(windows)]
+    job: Option<WindowsJob>,
+}
+
+impl StdioProcessTree {
+    fn new(process_group_id: Option<u32>) -> Self {
+        #[cfg(windows)]
+        let job = process_group_id.and_then(|pid| match WindowsJob::assign_process(pid) {
+            Ok(job) => Some(job),
+            Err(err) => {
+                warn!("failed to assign exec-server stdio process {pid} to a Job Object: {err}");
+                None
+            }
+        });
+        Self {
+            process_group_id,
+            #[cfg(windows)]
+            job,
+        }
+    }
+
+    fn terminate(&mut self, child_process: &mut Child) {
+        let Some(process_group_id) = self.process_group_id else {
+            kill_direct_child(child_process, "terminate");
+            return;
+        };
+
+        #[cfg(unix)]
+        if let Err(err) = codex_utils_pty::process_group::terminate_process_group(process_group_id)
+        {
+            warn!("failed to terminate exec-server stdio process group {process_group_id}: {err}");
+            kill_direct_child(child_process, "terminate");
+        }
+
+        #[cfg(windows)]
+        if !self.close_windows_job() && !kill_windows_process_tree(process_group_id) {
+            kill_direct_child(child_process, "terminate");
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = process_group_id;
+            kill_direct_child(child_process, "terminate");
+        }
+    }
+
+    fn kill(&mut self, child_process: &mut Child) {
+        let Some(process_group_id) = self.process_group_id else {
+            kill_direct_child(child_process, "kill");
+            return;
+        };
+
+        #[cfg(unix)]
+        if let Err(err) = codex_utils_pty::process_group::kill_process_group(process_group_id) {
+            warn!("failed to kill exec-server stdio process group {process_group_id}: {err}");
+        }
+
+        #[cfg(windows)]
+        if !self.close_windows_job() && !kill_windows_process_tree(process_group_id) {
+            kill_direct_child(child_process, "kill");
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = process_group_id;
+            kill_direct_child(child_process, "kill");
+        }
+    }
+
+    fn cleanup_after_parent_exit(&mut self) {
+        #[cfg(unix)]
+        if let Some(process_group_id) = self.process_group_id
+            && let Err(err) = codex_utils_pty::process_group::kill_process_group(process_group_id)
+        {
+            warn!("failed to kill exec-server stdio process group {process_group_id}: {err}");
+        }
+
+        #[cfg(windows)]
+        {
+            // Closing a successfully assigned Job Object reaps surviving descendants. If
+            // assignment failed, taskkill cannot reliably find descendants after the parent
+            // has already exited, so do not create a redundant cleanup helper here.
+            let _ = self.close_windows_job();
+        }
+    }
+
+    #[cfg(windows)]
+    fn close_windows_job(&mut self) -> bool {
+        let Some(job) = self.job.take() else {
+            return false;
+        };
+        if let Err(err) = job.terminate() {
+            debug!("failed to terminate exec-server stdio Job Object: {err}");
+        }
+        drop(job);
+        true
+    }
 }
 
 async fn wait_for_stdio_termination(terminate_rx: &mut watch::Receiver<bool>) {
@@ -134,63 +238,16 @@ async fn wait_for_stdio_termination(terminate_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn terminate_stdio_child(child_process: &mut Child, process_group_id: Option<u32>) {
-    terminate_process_tree(child_process, process_group_id);
+async fn terminate_stdio_child(child_process: &mut Child, process_tree: &mut StdioProcessTree) {
+    process_tree.terminate(child_process);
     match timeout(STDIO_TERMINATION_GRACE_PERIOD, child_process.wait()).await {
         Ok(result) => {
             log_stdio_child_wait_result(result);
         }
         Err(_) => {
-            kill_process_tree(child_process, process_group_id);
+            process_tree.kill(child_process);
             log_stdio_child_wait_result(child_process.wait().await);
         }
-    }
-}
-
-fn terminate_process_tree(child_process: &mut Child, process_group_id: Option<u32>) {
-    let Some(process_group_id) = process_group_id else {
-        kill_direct_child(child_process, "terminate");
-        return;
-    };
-
-    #[cfg(unix)]
-    if let Err(err) = codex_utils_pty::process_group::terminate_process_group(process_group_id) {
-        warn!("failed to terminate exec-server stdio process group {process_group_id}: {err}");
-        kill_direct_child(child_process, "terminate");
-    }
-
-    #[cfg(windows)]
-    if !kill_windows_process_tree(process_group_id) {
-        kill_direct_child(child_process, "terminate");
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = process_group_id;
-        kill_direct_child(child_process, "terminate");
-    }
-}
-
-fn kill_process_tree(child_process: &mut Child, process_group_id: Option<u32>) {
-    let Some(process_group_id) = process_group_id else {
-        kill_direct_child(child_process, "kill");
-        return;
-    };
-
-    #[cfg(unix)]
-    if let Err(err) = codex_utils_pty::process_group::kill_process_group(process_group_id) {
-        warn!("failed to kill exec-server stdio process group {process_group_id}: {err}");
-    }
-
-    #[cfg(windows)]
-    if !kill_windows_process_tree(process_group_id) {
-        kill_direct_child(child_process, "kill");
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = process_group_id;
-        kill_direct_child(child_process, "kill");
     }
 }
 
@@ -202,15 +259,8 @@ fn kill_direct_child(child_process: &mut Child, action: &str) {
 
 #[cfg(windows)]
 fn kill_windows_process_tree(pid: u32) -> bool {
-    let pid = pid.to_string();
-    match std::process::Command::new("taskkill")
-        .args(["/PID", pid.as_str(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) => status.success(),
+    match taskkill_process_tree(pid) {
+        Ok(success) => success,
         Err(err) => {
             warn!("failed to run taskkill for exec-server stdio process tree {pid}: {err}");
             false

@@ -428,6 +428,19 @@ pub enum PluginStartupTasks {
     Skip,
 }
 
+#[cfg(debug_assertions)]
+pub fn configure_thread_lifecycle_delays_for_tests(
+    unloading_delay_ms: Option<u64>,
+    shutdown_timeout_ms: Option<u64>,
+    draining_delay_ms: Option<u64>,
+) {
+    request_processors::configure_thread_lifecycle_delays_for_tests(
+        unloading_delay_ms,
+        shutdown_timeout_ms,
+        draining_delay_ms,
+    );
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppServerRuntimeOptions {
     pub plugin_startup_tasks: PluginStartupTasks,

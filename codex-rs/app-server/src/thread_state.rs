@@ -93,6 +93,14 @@ pub(crate) struct ThreadState {
     current_turn_history: ThreadHistoryBuilder,
     listener_thread: Option<Weak<CodexThread>>,
     watch_registration: WatchRegistration,
+    turn_start_ack_tx: Option<watch::Sender<Option<TurnStartAck>>>,
+    published_turn_start_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum TurnStartAck {
+    Started(Turn),
+    Failed { turn_id: String, message: String },
 }
 
 impl ThreadState {
@@ -151,12 +159,52 @@ impl ThreadState {
             self.turn_summary.started_at = payload.started_at;
         }
         self.current_turn_history.handle_event(event);
+        match event {
+            EventMsg::TurnStarted(_) => {
+                if let Some(turn) = self.current_turn_history.active_turn_snapshot()
+                    && let Some(tx) = self.turn_start_ack_tx.as_ref()
+                {
+                    self.published_turn_start_id = Some(turn.id.clone());
+                    tx.send_replace(Some(TurnStartAck::Started(turn)));
+                }
+            }
+            EventMsg::Error(error)
+                if self.published_turn_start_id.as_deref() != Some(event_turn_id) =>
+            {
+                if let Some(tx) = self.turn_start_ack_tx.as_ref() {
+                    tx.send_replace(Some(TurnStartAck::Failed {
+                        turn_id: event_turn_id.to_string(),
+                        message: error.message.clone(),
+                    }));
+                }
+            }
+            EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_)
+                if self.published_turn_start_id.as_deref() != Some(event_turn_id) =>
+            {
+                if let Some(tx) = self.turn_start_ack_tx.as_ref() {
+                    tx.send_replace(Some(TurnStartAck::Failed {
+                        turn_id: event_turn_id.to_string(),
+                        message: "turn ended before its durable start was published".to_string(),
+                    }));
+                }
+            }
+            _ => {}
+        }
         if matches!(event, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_))
             && !self.current_turn_history.has_active_turn()
         {
+            if self.published_turn_start_id.as_deref() == Some(event_turn_id) {
+                self.published_turn_start_id = None;
+            }
             self.last_terminal_turn_id = Some(event_turn_id.to_string());
             self.current_turn_history.reset();
         }
+    }
+
+    pub(crate) fn subscribe_turn_start_ack(&mut self) -> watch::Receiver<Option<TurnStartAck>> {
+        self.turn_start_ack_tx
+            .get_or_insert_with(|| watch::channel(None).0)
+            .subscribe()
     }
 
     pub(crate) fn note_thread_settings(&mut self, thread_settings: ThreadSettings) -> bool {
@@ -207,7 +255,69 @@ mod tests {
     use codex_protocol::config_types::CollaborationMode;
     use codex_protocol::config_types::ModeKind;
     use codex_protocol::config_types::Settings;
+    use codex_protocol::protocol::TurnCompleteEvent;
     use codex_utils_absolute_path::AbsolutePathBuf;
+
+    #[test]
+    fn terminal_event_without_published_start_fails_start_ack() {
+        let mut state = ThreadState::default();
+        let mut ack_rx = state.subscribe_turn_start_ack();
+
+        state.track_current_turn_event(
+            "turn-without-start",
+            &EventMsg::TurnComplete(TurnCompleteEvent {
+                turn_id: "turn-without-start".to_string(),
+                last_agent_message: None,
+                error: None,
+                started_at: None,
+                completed_at: Some(1),
+                duration_ms: Some(0),
+                time_to_first_token_ms: None,
+            }),
+        );
+
+        assert!(ack_rx.has_changed().expect("ack channel should stay open"));
+        let ack = ack_rx.borrow_and_update().clone();
+        assert!(matches!(
+            ack,
+            Some(TurnStartAck::Failed { turn_id, .. }) if turn_id == "turn-without-start"
+        ));
+    }
+
+    #[test]
+    fn terminal_event_does_not_overwrite_published_start_ack() {
+        let mut state = ThreadState::default();
+        let mut ack_rx = state.subscribe_turn_start_ack();
+
+        state.track_current_turn_event(
+            "fast-turn",
+            &EventMsg::TurnStarted(codex_protocol::protocol::TurnStartedEvent {
+                turn_id: "fast-turn".to_string(),
+                trace_id: None,
+                started_at: Some(1),
+                model_context_window: None,
+                collaboration_mode_kind: Default::default(),
+            }),
+        );
+        state.track_current_turn_event(
+            "fast-turn",
+            &EventMsg::TurnComplete(TurnCompleteEvent {
+                turn_id: "fast-turn".to_string(),
+                last_agent_message: None,
+                error: None,
+                started_at: Some(1),
+                completed_at: Some(1),
+                duration_ms: Some(0),
+                time_to_first_token_ms: None,
+            }),
+        );
+
+        let ack = ack_rx.borrow_and_update().clone();
+        assert!(matches!(
+            ack,
+            Some(TurnStartAck::Started(turn)) if turn.id == "fast-turn"
+        ));
+    }
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -367,6 +477,17 @@ impl ThreadStateManager {
     pub(crate) async fn thread_state(&self, thread_id: ThreadId) -> Arc<Mutex<ThreadState>> {
         let mut state = self.state.lock().await;
         state.threads.entry(thread_id).or_default().state.clone()
+    }
+
+    pub(crate) async fn subscribe_turn_start_ack(
+        &self,
+        thread_id: ThreadId,
+    ) -> watch::Receiver<Option<TurnStartAck>> {
+        self.thread_state(thread_id)
+            .await
+            .lock()
+            .await
+            .subscribe_turn_start_ack()
     }
 
     pub(crate) fn current_listener_command_tx(

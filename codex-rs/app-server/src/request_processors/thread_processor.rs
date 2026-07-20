@@ -3032,12 +3032,7 @@ impl ThreadRequestProcessor {
                 .contains(&thread_id)
         {
             self.outgoing
-                .send_error(
-                    request_id,
-                    invalid_request(format!(
-                        "thread {thread_id} is closing; retry thread/resume after the thread is closed"
-                    )),
-                )
+                .send_error(request_id, thread_draining_error(thread_id))
                 .await;
             return Ok(());
         }
@@ -3486,6 +3481,9 @@ impl ThreadRequestProcessor {
         };
 
         if let Some((existing_thread_id, existing_thread, mut source_thread)) = running_thread {
+            if existing_thread.is_closing() {
+                return Err(thread_draining_error(existing_thread_id));
+            }
             let paginated_resume =
                 matches!(source_thread.history_mode, ThreadHistoryMode::Paginated);
             let existing_thread_rollout_path = existing_thread.rollout_path();
@@ -3533,6 +3531,7 @@ impl ThreadRequestProcessor {
                         }
                         ThreadShutdownResult::TimedOut => {
                             warn!("thread {existing_thread_id} shutdown timed out");
+                            return Err(thread_draining_error(existing_thread_id));
                         }
                     }
                 }

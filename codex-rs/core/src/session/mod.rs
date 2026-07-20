@@ -6,7 +6,9 @@ use std::fmt::Debug;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -164,6 +166,7 @@ use rmcp::model::RequestId;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
+use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -400,9 +403,26 @@ pub(crate) struct SessionIo {
     // Shared future for the background submission loop completion so multiple
     // callers can wait for shutdown.
     pub(crate) session_loop_termination: SessionLoopTermination,
+    // Serializes submissions with shutdown. Once Shutdown is accepted, no
+    // later operation may be queued against the terminating session loop.
+    pub(crate) submission_lifecycle: SessionSubmissionLifecycle,
 }
 
 pub(crate) type SessionLoopTermination = Shared<BoxFuture<'static, ()>>;
+
+pub(crate) struct SessionSubmissionLifecycle {
+    gate: Semaphore,
+    closing: AtomicBool,
+}
+
+impl Default for SessionSubmissionLifecycle {
+    fn default() -> Self {
+        Self {
+            gate: Semaphore::new(1),
+            closing: AtomicBool::new(false),
+        }
+    }
+}
 
 pub(crate) struct SessionSpawnArgs {
     pub(crate) config: Config,
@@ -747,6 +767,7 @@ impl Session {
             rx_event,
             agent_status: agent_status_rx,
             session_loop_termination: session_loop_termination_from_handle(session_loop_handle),
+            submission_lifecycle: SessionSubmissionLifecycle::default(),
         };
 
         Ok((session, io))
@@ -754,6 +775,10 @@ impl Session {
 }
 
 impl SessionIo {
+    pub(crate) fn is_closing(&self) -> bool {
+        self.submission_lifecycle.closing.load(Ordering::Acquire)
+    }
+
     /// Submit the `op` wrapped in a `Submission` with a unique ID.
     pub(crate) async fn submit(&self, op: Op) -> CodexResult<String> {
         self.submit_with_trace(op, /*trace*/ None).await
@@ -795,6 +820,19 @@ impl SessionIo {
 
     /// Use sparingly: prefer `submit()` so submission IDs are generated consistently.
     pub(crate) async fn submit_with_id(&self, mut sub: Submission) -> CodexResult<()> {
+        let is_shutdown = matches!(&sub.op, Op::Shutdown);
+        let _submission_permit = self
+            .submission_lifecycle
+            .gate
+            .acquire()
+            .await
+            .map_err(|_| CodexErr::InternalAgentDied)?;
+        if self.submission_lifecycle.closing.load(Ordering::Acquire) {
+            if is_shutdown {
+                return Ok(());
+            }
+            return Err(CodexErr::ThreadClosing);
+        }
         if sub.trace.is_none() {
             sub.trace = current_span_w3c_trace_context();
         }
@@ -802,6 +840,11 @@ impl SessionIo {
             .send(sub)
             .await
             .map_err(|_| CodexErr::InternalAgentDied)?;
+        if is_shutdown {
+            self.submission_lifecycle
+                .closing
+                .store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1745,7 +1788,7 @@ impl Session {
     }
 
     /// Persist the event to rollout and send it to clients.
-    pub(crate) async fn send_event(&self, turn_context: &TurnContext, msg: EventMsg) {
+    pub(crate) async fn send_event(&self, turn_context: &TurnContext, msg: EventMsg) -> bool {
         let legacy_source = msg.clone();
         if let EventMsg::Error(error) = &legacy_source
             && error
@@ -1769,7 +1812,7 @@ impl Session {
             id: turn_context.sub_id.clone(),
             msg,
         };
-        self.send_event_raw(event).await;
+        let persistence_succeeded = self.send_event_raw(event).await;
         self.maybe_notify_parent_of_terminal_turn(turn_context, &legacy_source)
             .await;
         self.maybe_mirror_event_text_to_realtime(&legacy_source)
@@ -1788,6 +1831,7 @@ impl Session {
             };
             self.send_event_raw(legacy_event).await;
         }
+        persistence_succeeded
     }
 
     /// Forwards terminal turn events from spawned MultiAgentV2 children to their direct parent.
@@ -1956,13 +2000,13 @@ impl Session {
         self.conversation.clear_active_handoff().await;
     }
 
-    pub(crate) async fn send_event_raw(&self, event: Event) {
+    pub(crate) async fn send_event_raw(&self, event: Event) -> bool {
         self.send_event_raw_with_persistence(event, /*persist*/ true)
-            .await;
+            .await
     }
 
     /// Delivers an event without creating a local rollout for a thread that has not materialized.
-    pub(crate) async fn send_event_raw_without_materializing_rollout(&self, event: Event) {
+    pub(crate) async fn send_event_raw_without_materializing_rollout(&self, event: Event) -> bool {
         let persist = match self.current_rollout_path().await {
             Ok(Some(path)) => codex_rollout::existing_rollout_path(&path).await.is_some(),
             Ok(None) => true,
@@ -1971,19 +2015,27 @@ impl Session {
                 true
             }
         };
-        self.send_event_raw_with_persistence(event, persist).await;
+        self.send_event_raw_with_persistence(event, persist).await
     }
 
-    async fn send_event_raw_with_persistence(&self, event: Event, persist: bool) {
+    async fn send_event_raw_with_persistence(&self, event: Event, persist: bool) -> bool {
         // Persist the event into rollout storage; the store applies its persistence policy.
-        if persist {
+        let persistence_succeeded = if persist {
             let rollout_items = vec![RolloutItem::EventMsg(event.msg.clone())];
-            self.persist_rollout_items(&rollout_items).await;
+            self.persist_rollout_items(&rollout_items).await
+        } else {
+            true
+        };
+        // A start notification is also the app-server's acceptance boundary. Never publish it
+        // when its canonical rollout append failed, or clients could observe a durable-less turn.
+        if !persistence_succeeded && matches!(event.msg, EventMsg::TurnStarted(_)) {
+            return false;
         }
         self.services
             .rollout_thread_trace
             .record_protocol_event(&event.msg);
         self.deliver_event_raw(event).await;
+        persistence_succeeded
     }
 
     async fn deliver_event_raw(&self, event: Event) {
@@ -3463,12 +3515,14 @@ impl Session {
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(item_count = items.len()))]
-    pub(crate) async fn persist_rollout_items(&self, items: &[RolloutItem]) {
+    pub(crate) async fn persist_rollout_items(&self, items: &[RolloutItem]) -> bool {
         if let Some(live_thread) = self.live_thread()
             && let Err(e) = live_thread.append_items(items).await
         {
             error!("failed to record rollout items: {e:#}");
+            return false;
         }
+        true
     }
 
     pub(crate) async fn clone_history(&self) -> ContextManager {

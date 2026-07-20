@@ -83,6 +83,7 @@ use tokio::time::Duration;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
+use uuid::Uuid;
 
 use crate::models_refresh_worker::ModelsRefreshWorker;
 
@@ -244,6 +245,7 @@ impl MessageProcessor {
             plugin_startup_tasks,
         } = args;
         let thread_state_manager = ThreadStateManager::new();
+        let runtime_instance_id = Uuid::now_v7().to_string();
         // The thread store is intentionally process-scoped. Config reloads can
         // affect per-thread behavior, but they must not move newly started,
         // resumed, or forked threads to a different persistence backend/root.
@@ -380,6 +382,7 @@ impl MessageProcessor {
             Arc::clone(&config),
             config_warnings.clone(),
             rpc_transport,
+            runtime_instance_id,
         );
         let marketplace_processor = MarketplaceRequestProcessor::new(
             Arc::clone(&config),

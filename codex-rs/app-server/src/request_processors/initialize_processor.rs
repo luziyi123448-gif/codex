@@ -22,6 +22,7 @@ pub(crate) struct InitializeRequestProcessor {
     config: Arc<Config>,
     config_warnings: Arc<Vec<ConfigWarningNotification>>,
     rpc_transport: AppServerRpcTransport,
+    runtime_instance_id: String,
 }
 
 impl InitializeRequestProcessor {
@@ -31,6 +32,7 @@ impl InitializeRequestProcessor {
         config: Arc<Config>,
         config_warnings: Vec<ConfigWarningNotification>,
         rpc_transport: AppServerRpcTransport,
+        runtime_instance_id: String,
     ) -> Self {
         Self {
             outgoing,
@@ -38,6 +40,7 @@ impl InitializeRequestProcessor {
             config,
             config_warnings: Arc::new(config_warnings),
             rpc_transport,
+            runtime_instance_id,
         }
     }
 
@@ -137,6 +140,7 @@ impl InitializeRequestProcessor {
         let user_agent = get_codex_user_agent();
         let response = InitializeResponse {
             user_agent,
+            runtime_instance_id: self.runtime_instance_id.clone(),
             codex_home,
             platform_family: std::env::consts::FAMILY.to_string(),
             platform_os: std::env::consts::OS.to_string(),

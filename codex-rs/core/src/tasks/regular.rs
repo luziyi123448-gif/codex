@@ -7,6 +7,7 @@ use crate::session::turn::run_turn;
 use crate::session::turn_context::TurnContext;
 use crate::session_startup_prewarm::SessionStartupPrewarmResolution;
 use crate::state::TaskKind;
+use codex_protocol::error::CodexErr;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TurnStartedEvent;
 use tracing::Instrument;
@@ -54,13 +55,18 @@ impl SessionTask for RegularTask {
                 model_context_window: ctx.model_context_window(),
                 collaboration_mode_kind: ctx.mode,
             });
-            sess.send_event(ctx.as_ref(), event).await;
+            if !sess.send_event(ctx.as_ref(), event).await {
+                return Err(CodexErr::Io(std::io::Error::other(
+                    "failed to durably record turn start",
+                )));
+            }
             sess.set_server_reasoning_included(/*included*/ false).await;
-            sess.consume_startup_prewarm_for_regular_turn(&cancellation_token)
-                .await
+            Ok(sess
+                .consume_startup_prewarm_for_regular_turn(&cancellation_token)
+                .await)
         }
         .instrument(trace_span!("regular_task.prepare_run_turn"))
-        .await;
+        .await?;
         let prewarmed_client_session = match prewarmed_client_session {
             SessionStartupPrewarmResolution::Cancelled => return Ok(None),
             SessionStartupPrewarmResolution::Unavailable { .. } => None,

@@ -32,6 +32,8 @@ mod server;
 mod telemetry;
 mod trace_context;
 mod websocket_pong_watchdog;
+#[cfg(windows)]
+mod windows_job;
 
 use codex_exec_server_protocol as protocol;
 
@@ -177,3 +179,7 @@ pub use server::ExecServerListenUrlParseError;
 pub use server::run_main;
 pub use server::run_main_with_telemetry;
 pub use telemetry::ExecServerTelemetry;
+#[cfg(windows)]
+pub use windows_job::WindowsJob;
+#[cfg(windows)]
+pub use windows_job::taskkill_process_tree;

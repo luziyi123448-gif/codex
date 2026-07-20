@@ -5,6 +5,11 @@ import type { AbsolutePathBuf } from "./AbsolutePathBuf";
 
 export type InitializeResponse = { userAgent: string,
 /**
+ * Unique identifier for this running app-server process. A changed value
+ * marks a new idempotency scope for `clientUserMessageId`.
+ */
+runtimeInstanceId: string,
+/**
  * Absolute path to the server's $CODEX_HOME directory.
  */
 codexHome: AbsolutePathBuf,

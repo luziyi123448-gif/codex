@@ -404,6 +404,38 @@ async fn regular_turn_emits_turn_started_with_trace_id_without_waiting_for_start
 }
 
 #[tokio::test]
+async fn failed_turn_start_persistence_is_not_published() {
+    let (mut sess, tc, rx) = make_session_and_context_with_rx().await;
+    attach_thread_persistence(Arc::get_mut(&mut sess).expect("unique test session")).await;
+    sess.live_thread()
+        .expect("test session should have a live thread")
+        .shutdown()
+        .await
+        .expect("shutting down test rollout should succeed");
+
+    let published = sess
+        .send_event(
+            tc.as_ref(),
+            EventMsg::TurnStarted(TurnStartedEvent {
+                turn_id: tc.sub_id.clone(),
+                trace_id: tc.trace_id.clone(),
+                started_at: tc.turn_timing_state.started_at_unix_secs().await,
+                model_context_window: tc.model_context_window(),
+                collaboration_mode_kind: tc.mode,
+            }),
+        )
+        .await;
+
+    assert!(!published);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+            .await
+            .is_err(),
+        "a durable-less TurnStarted must not reach clients"
+    );
+}
+
+#[tokio::test]
 async fn request_mcp_server_elicitation_auto_accepts_when_auto_deny_is_enabled() {
     let (session, turn_context, rx) = make_session_and_context_with_rx().await;
     session
@@ -6373,6 +6405,7 @@ async fn submit_with_id_captures_current_span_trace_context() {
         rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: completed_session_loop_termination(),
+        submission_lifecycle: Default::default(),
     };
 
     let _trace_test_context = install_test_tracing("codex-core-tests");
@@ -7137,6 +7170,7 @@ async fn shutdown_and_wait_allows_multiple_waiters() {
         rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(session_loop_handle),
+        submission_lifecycle: Default::default(),
     });
 
     let waiter_1 = {
@@ -7159,6 +7193,99 @@ async fn shutdown_and_wait_allows_multiple_waiters() {
 }
 
 #[tokio::test]
+async fn shutdown_submission_fences_later_user_input_before_loop_termination() {
+    let (tx_sub, rx_sub) = async_channel::bounded(4);
+    let (_tx_event, rx_event) = async_channel::unbounded();
+    let (shutdown_complete_tx, shutdown_complete_rx) = tokio::sync::oneshot::channel();
+    let session_loop_handle = tokio::spawn(async move {
+        let _ = shutdown_complete_rx.await;
+    });
+    let io = Arc::new(SessionIo {
+        tx_sub,
+        rx_event,
+        agent_status: watch::channel(AgentStatus::PendingInit).1,
+        session_loop_termination: session_loop_termination_from_handle(session_loop_handle),
+        submission_lifecycle: Default::default(),
+    });
+
+    let shutdown_waiter = {
+        let io = Arc::clone(&io);
+        tokio::spawn(async move { io.shutdown_and_wait().await })
+    };
+    let shutdown = rx_sub.recv().await.expect("shutdown submission");
+    assert_eq!(shutdown.op, Op::Shutdown);
+    assert!(!shutdown_waiter.is_finished());
+
+    let error = io
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "must not be accepted after shutdown".to_string(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: Default::default(),
+        })
+        .await
+        .expect_err("user input after Shutdown must fail closed");
+    assert!(matches!(error, CodexErr::ThreadClosing));
+    assert!(rx_sub.try_recv().is_err());
+
+    shutdown_complete_tx
+        .send(())
+        .expect("session loop should still be waiting to terminate");
+    shutdown_waiter
+        .await
+        .expect("shutdown waiter join")
+        .expect("shutdown waiter");
+}
+
+#[tokio::test]
+async fn cancelled_shutdown_before_enqueue_does_not_fence_session() {
+    let (tx_sub, rx_sub) = async_channel::bounded(1);
+    let (_tx_event, rx_event) = async_channel::unbounded();
+    let io = Arc::new(SessionIo {
+        tx_sub,
+        rx_event,
+        agent_status: watch::channel(AgentStatus::PendingInit).1,
+        session_loop_termination: completed_session_loop_termination(),
+        submission_lifecycle: Default::default(),
+    });
+
+    io.submit(Op::Interrupt)
+        .await
+        .expect("fill submission queue");
+    let blocked_shutdown = {
+        let io = Arc::clone(&io);
+        tokio::spawn(async move { io.submit(Op::Shutdown).await })
+    };
+    tokio::task::yield_now().await;
+    assert!(!blocked_shutdown.is_finished());
+    blocked_shutdown.abort();
+    blocked_shutdown
+        .await
+        .expect_err("blocked shutdown should be cancelled");
+
+    assert_eq!(
+        rx_sub.recv().await.expect("queued submission").op,
+        Op::Interrupt
+    );
+    io.submit(Op::UserInput {
+        items: vec![UserInput::Text {
+            text: "session remains usable".to_string(),
+            text_elements: Vec::new(),
+        }],
+        final_output_json_schema: None,
+        responsesapi_client_metadata: None,
+        additional_context: Default::default(),
+        thread_settings: Default::default(),
+    })
+    .await
+    .expect("cancelled pre-enqueue shutdown must not fence later input");
+}
+
+#[tokio::test]
 async fn shutdown_and_wait_waits_when_shutdown_is_already_in_progress() {
     let (_session, _turn_context) = make_session_and_context().await;
     let (tx_sub, rx_sub) = async_channel::bounded(4);
@@ -7173,6 +7300,7 @@ async fn shutdown_and_wait_waits_when_shutdown_is_already_in_progress() {
         rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(session_loop_handle),
+        submission_lifecycle: Default::default(),
     });
 
     let waiter = {
@@ -7209,6 +7337,7 @@ async fn shutdown_and_wait_shuts_down_cached_guardian_subagent() {
         rx_event: parent_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(parent_session_loop_handle),
+        submission_lifecycle: Default::default(),
     };
 
     let (child_session, _child_turn_context) = make_session_and_context().await;
@@ -7231,6 +7360,7 @@ async fn shutdown_and_wait_shuts_down_cached_guardian_subagent() {
         rx_event: child_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(child_session_loop_handle),
+        submission_lifecycle: Default::default(),
     };
     parent_session
         .guardian_review_session
@@ -7263,6 +7393,7 @@ async fn cached_guardian_subagent_exposes_its_rollout_path() {
         rx_event: child_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(child_session_loop_handle),
+        submission_lifecycle: Default::default(),
     };
     parent_session
         .guardian_review_session
@@ -7294,6 +7425,7 @@ async fn shutdown_and_wait_shuts_down_tracked_ephemeral_guardian_review() {
         rx_event: parent_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(parent_session_loop_handle),
+        submission_lifecycle: Default::default(),
     };
 
     let (child_session, _child_turn_context) = make_session_and_context().await;
@@ -7316,6 +7448,7 @@ async fn shutdown_and_wait_shuts_down_tracked_ephemeral_guardian_review() {
         rx_event: child_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(child_session_loop_handle),
+        submission_lifecycle: Default::default(),
     };
     parent_session
         .guardian_review_session

@@ -152,12 +152,15 @@ impl TracingHarness {
             )
             .await;
         assert!(harness.session.initialized());
+        // JSON-RPC transports finalize connection readiness after initialize so thread/start can
+        // auto-attach its event listener. This harness calls MessageProcessor directly and must
+        // mirror that outer transport step explicitly.
+        harness
+            .processor
+            .connection_initialized(TEST_CONNECTION_ID, /*request_attestation*/ false)
+            .await;
 
         Ok(harness)
-    }
-
-    fn reset_tracing(&self) {
-        self.tracing.exporter.reset();
     }
 
     async fn shutdown(self) {
@@ -176,15 +179,25 @@ impl TracingHarness {
         let mut request = request_from_client_request(request);
         request.trace = trace;
 
-        self.processor
-            .process_request(
-                TEST_CONNECTION_ID,
-                request,
-                &AppServerTransport::Stdio,
-                Arc::clone(&self.session),
-            )
-            .await;
-        read_response(&mut self.outgoing_rx, request_id).await
+        // The real transport drains outbound messages while a request is in flight. This became
+        // essential once turn/start began waiting for the listener's durable TurnStarted event:
+        // awaiting process_request first can fill the bounded test channel with notifications and
+        // prevent that listener from reaching the acknowledgement event.
+        let processor = Arc::clone(&self.processor);
+        let session = Arc::clone(&self.session);
+        let request_task = tokio::spawn(async move {
+            processor
+                .process_request(
+                    TEST_CONNECTION_ID,
+                    request,
+                    &AppServerTransport::Stdio,
+                    session,
+                )
+                .await;
+        });
+        let response = read_response(&mut self.outgoing_rx, request_id).await;
+        request_task.await.expect("request task should not panic");
+        response
     }
 
     async fn start_thread(
@@ -428,7 +441,9 @@ async fn read_response<T: serde::de::DeserializeOwned>(
     request_id: i64,
 ) -> T {
     loop {
-        let envelope = tokio::time::timeout(std::time::Duration::from_secs(5), outgoing_rx.recv())
+        // turn/start now replies only after the core listener publishes the durable TurnStarted
+        // event. Keep this harness timeout above that 30-second production acknowledgement bound.
+        let envelope = tokio::time::timeout(std::time::Duration::from_secs(35), outgoing_rx.recv())
             .await
             .expect("timed out waiting for response")
             .expect("outgoing channel closed");
@@ -443,14 +458,20 @@ async fn read_response<T: serde::de::DeserializeOwned>(
         if connection_id != TEST_CONNECTION_ID {
             continue;
         }
-        let crate::outgoing_message::OutgoingMessage::Response(response) = message else {
-            continue;
-        };
-        if response.id != RequestId::Integer(request_id) {
-            continue;
+        match message {
+            crate::outgoing_message::OutgoingMessage::Response(response)
+                if response.id == RequestId::Integer(request_id) =>
+            {
+                return serde_json::from_value(response.result)
+                    .expect("response payload should deserialize");
+            }
+            crate::outgoing_message::OutgoingMessage::Error(error)
+                if error.id == RequestId::Integer(request_id) =>
+            {
+                panic!("request {request_id} failed: {error:?}");
+            }
+            _ => continue,
         }
-        return serde_json::from_value(response.result)
-            .expect("response payload should deserialize");
     }
 }
 
@@ -638,8 +659,6 @@ async fn turn_start_jsonrpc_span_parents_core_turn_spans() -> Result<()> {
     let mut harness = TracingHarness::new().await?;
     let thread_start_response = harness.start_thread(/*request_id*/ 2, /*trace*/ None).await;
     let thread_id = thread_start_response.thread.id.clone();
-
-    harness.reset_tracing();
 
     let RemoteTrace {
         trace_id: remote_trace_id,

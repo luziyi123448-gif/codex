@@ -23,6 +23,7 @@ use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
+use uuid::Uuid;
 
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -57,12 +58,65 @@ async fn initialize_uses_client_info_name_as_originator() -> Result<()> {
         codex_home: response_codex_home,
         platform_family,
         platform_os,
+        runtime_instance_id,
     } = to_response::<InitializeResponse>(response)?;
 
     assert!(user_agent.starts_with("codex_vscode/"));
     assert_eq!(response_codex_home, expected_codex_home);
     assert_eq!(platform_family, std::env::consts::FAMILY);
     assert_eq!(platform_os, std::env::consts::OS);
+    Uuid::parse_str(&runtime_instance_id)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_instance_id_changes_between_server_processes() -> Result<()> {
+    let server = create_mock_responses_server_sequence_unchecked(Vec::new()).await;
+    let codex_home = TempDir::new()?;
+    create_config_toml(codex_home.path(), &server.uri(), "never")?;
+
+    let mut first_server = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .build()
+        .await?;
+    let first_message = timeout(
+        DEFAULT_READ_TIMEOUT,
+        first_server.initialize_with_client_info(ClientInfo {
+            name: "runtime-id-test".to_string(),
+            title: None,
+            version: "0.1.0".to_string(),
+        }),
+    )
+    .await??;
+    let JSONRPCMessage::Response(first_response) = first_message else {
+        anyhow::bail!("expected first initialize response, got {first_message:?}");
+    };
+    let first_id = to_response::<InitializeResponse>(first_response)?.runtime_instance_id;
+    Uuid::parse_str(&first_id)?;
+    first_server.shutdown_gracefully().await?;
+
+    let mut second_server = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .build()
+        .await?;
+    let second_message = timeout(
+        DEFAULT_READ_TIMEOUT,
+        second_server.initialize_with_client_info(ClientInfo {
+            name: "runtime-id-test".to_string(),
+            title: None,
+            version: "0.1.0".to_string(),
+        }),
+    )
+    .await??;
+    let JSONRPCMessage::Response(second_response) = second_message else {
+        anyhow::bail!("expected second initialize response, got {second_message:?}");
+    };
+    let second_id = to_response::<InitializeResponse>(second_response)?.runtime_instance_id;
+    Uuid::parse_str(&second_id)?;
+
+    assert_ne!(first_id, second_id);
     Ok(())
 }
 
@@ -163,12 +217,14 @@ async fn initialize_respects_originator_override_env_var() -> Result<()> {
         codex_home: response_codex_home,
         platform_family,
         platform_os,
+        runtime_instance_id,
     } = to_response::<InitializeResponse>(response)?;
 
     assert!(user_agent.starts_with("codex_originator_via_env_var/"));
     assert_eq!(response_codex_home, expected_codex_home);
     assert_eq!(platform_family, std::env::consts::FAMILY);
     assert_eq!(platform_os, std::env::consts::OS);
+    Uuid::parse_str(&runtime_instance_id)?;
     Ok(())
 }
 

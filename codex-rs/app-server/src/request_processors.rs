@@ -645,6 +645,10 @@ mod request_errors;
 mod thread_delete;
 mod thread_goal_processor;
 mod thread_lifecycle;
+#[cfg(debug_assertions)]
+pub(crate) use thread_lifecycle::configure_thread_lifecycle_delays_for_tests;
+#[cfg(test)]
+mod thread_lifecycle_tests;
 mod thread_resume_redaction;
 mod thread_summary;
 

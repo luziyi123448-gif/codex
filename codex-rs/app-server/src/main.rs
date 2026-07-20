@@ -53,6 +53,18 @@ struct AppServerArgs {
     #[arg(long = "disable-plugin-startup-tasks-for-tests", hide = true)]
     disable_plugin_startup_tasks_for_tests: bool,
 
+    #[cfg(debug_assertions)]
+    #[arg(long = "thread-unloading-delay-ms-for-tests", hide = true)]
+    thread_unloading_delay_ms_for_tests: Option<u64>,
+
+    #[cfg(debug_assertions)]
+    #[arg(long = "thread-shutdown-timeout-ms-for-tests", hide = true)]
+    thread_shutdown_timeout_ms_for_tests: Option<u64>,
+
+    #[cfg(debug_assertions)]
+    #[arg(long = "thread-draining-delay-ms-for-tests", hide = true)]
+    thread_draining_delay_ms_for_tests: Option<u64>,
+
     /// Enable remote control for this app-server process without changing persistence.
     #[arg(long = "remote-control", hide = true)]
     remote_control: bool,
@@ -69,6 +81,12 @@ fn main() -> anyhow::Result<()> {
             strict_config,
             #[cfg(debug_assertions)]
             disable_plugin_startup_tasks_for_tests,
+            #[cfg(debug_assertions)]
+            thread_unloading_delay_ms_for_tests,
+            #[cfg(debug_assertions)]
+            thread_shutdown_timeout_ms_for_tests,
+            #[cfg(debug_assertions)]
+            thread_draining_delay_ms_for_tests,
             remote_control,
         } = AppServerArgs::parse();
         let loader_overrides = if disable_managed_config_from_debug_env() {
@@ -85,6 +103,12 @@ fn main() -> anyhow::Result<()> {
         if disable_plugin_startup_tasks_for_tests {
             runtime_options.plugin_startup_tasks = PluginStartupTasks::Skip;
         }
+        #[cfg(debug_assertions)]
+        codex_app_server::configure_thread_lifecycle_delays_for_tests(
+            thread_unloading_delay_ms_for_tests,
+            thread_shutdown_timeout_ms_for_tests,
+            thread_draining_delay_ms_for_tests,
+        );
         runtime_options.remote_control_startup_mode =
             match (remote_control, remote_control_disabled) {
                 (true, _) => codex_app_server::RemoteControlStartupMode::EnabledEphemeral,

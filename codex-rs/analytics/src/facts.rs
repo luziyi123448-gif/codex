@@ -146,6 +146,7 @@ pub enum CodexErrKind {
     Stream,
     ContextWindowExceeded,
     ThreadNotFound,
+    ThreadClosing,
     AgentLimitReached,
     SessionConfiguredNotFirstEvent,
     Timeout,
@@ -203,6 +204,7 @@ impl From<&CodexErr> for CodexErrKind {
             CodexErr::Stream(..) => CodexErrKind::Stream,
             CodexErr::ContextWindowExceeded => CodexErrKind::ContextWindowExceeded,
             CodexErr::ThreadNotFound(_) => CodexErrKind::ThreadNotFound,
+            CodexErr::ThreadClosing => CodexErrKind::ThreadClosing,
             CodexErr::AgentLimitReached { .. } => CodexErrKind::AgentLimitReached,
             CodexErr::SessionConfiguredNotFirstEvent => {
                 CodexErrKind::SessionConfiguredNotFirstEvent

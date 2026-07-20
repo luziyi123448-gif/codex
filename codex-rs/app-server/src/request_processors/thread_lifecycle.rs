@@ -1,7 +1,51 @@
 use super::*;
 use codex_protocol::config_types::MultiAgentMode;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
-pub(super) const THREAD_UNLOADING_DELAY: Duration = Duration::from_secs(30 * 60);
+const DEFAULT_THREAD_UNLOADING_DELAY_MS: u64 = 30 * 60 * 1_000;
+const DEFAULT_THREAD_SHUTDOWN_TIMEOUT_MS: u64 = 10_000;
+static THREAD_UNLOADING_DELAY_MS: AtomicU64 = AtomicU64::new(DEFAULT_THREAD_UNLOADING_DELAY_MS);
+static THREAD_SHUTDOWN_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_THREAD_SHUTDOWN_TIMEOUT_MS);
+#[cfg(debug_assertions)]
+static THREAD_DRAINING_DELAY_MS_FOR_TESTS: AtomicU64 = AtomicU64::new(0);
+pub(super) const THREAD_DRAINING_ERROR_CODE: &str = "THREAD_DRAINING";
+
+#[cfg(debug_assertions)]
+pub(crate) fn configure_thread_lifecycle_delays_for_tests(
+    unloading_delay_ms: Option<u64>,
+    shutdown_timeout_ms: Option<u64>,
+    draining_delay_ms: Option<u64>,
+) {
+    if let Some(delay_ms) = unloading_delay_ms {
+        THREAD_UNLOADING_DELAY_MS.store(delay_ms, Ordering::Relaxed);
+    }
+    if let Some(timeout_ms) = shutdown_timeout_ms {
+        THREAD_SHUTDOWN_TIMEOUT_MS.store(timeout_ms, Ordering::Relaxed);
+    }
+    if let Some(delay_ms) = draining_delay_ms {
+        THREAD_DRAINING_DELAY_MS_FOR_TESTS.store(delay_ms, Ordering::Relaxed);
+    }
+}
+
+fn thread_unloading_delay() -> Duration {
+    Duration::from_millis(THREAD_UNLOADING_DELAY_MS.load(Ordering::Relaxed))
+}
+
+fn thread_shutdown_timeout() -> Duration {
+    Duration::from_millis(THREAD_SHUTDOWN_TIMEOUT_MS.load(Ordering::Relaxed))
+}
+
+pub(super) fn thread_draining_error(thread_id: ThreadId) -> JSONRPCErrorError {
+    let mut error = invalid_request(format!(
+        "thread {thread_id} is closing; retry after the thread is closed"
+    ));
+    error.data = Some(serde_json::json!({
+        "thread_error_code": THREAD_DRAINING_ERROR_CODE,
+        "thread_id": thread_id.to_string(),
+    }));
+    error
+}
 
 #[derive(Clone)]
 pub(super) struct ListenerTaskContext {
@@ -153,12 +197,13 @@ pub(super) async fn ensure_conversation_listener(
             )));
         }
     };
+    if conversation.is_closing() {
+        return Err(thread_draining_error(conversation_id));
+    }
     let thread_state = {
         let pending_thread_unloads = listener_task_context.pending_thread_unloads.lock().await;
         if pending_thread_unloads.contains(&conversation_id) {
-            return Err(invalid_request(format!(
-                "thread {conversation_id} is closing; retry after the thread is closed"
-            )));
+            return Err(thread_draining_error(conversation_id));
         }
         let Some(thread_state) = listener_task_context
             .thread_state_manager
@@ -220,13 +265,11 @@ pub(super) async fn ensure_listener_task_running(
     let Some(mut unloading_state) = UnloadingState::new(
         &listener_task_context,
         conversation_id,
-        THREAD_UNLOADING_DELAY,
+        thread_unloading_delay(),
     )
     .await
     else {
-        return Err(invalid_request(format!(
-            "thread {conversation_id} is closing; retry after the thread is closed"
-        )));
+        return Err(thread_draining_error(conversation_id));
     };
     let config = conversation.config().await;
     let environments = conversation.environment_selections().await;
@@ -391,11 +434,36 @@ pub(super) async fn ensure_listener_task_running(
 }
 
 pub(super) async fn wait_for_thread_shutdown(thread: &Arc<CodexThread>) -> ThreadShutdownResult {
-    match tokio::time::timeout(Duration::from_secs(10), thread.shutdown_and_wait()).await {
+    match tokio::time::timeout(thread_shutdown_timeout(), thread.shutdown_and_wait()).await {
         Ok(Ok(())) => ThreadShutdownResult::Complete,
         Ok(Err(_)) => ThreadShutdownResult::SubmitFailed,
         Err(_) => ThreadShutdownResult::TimedOut,
     }
+}
+
+async fn finalize_idle_thread_unload(
+    thread_manager: &ThreadManager,
+    outgoing: &OutgoingMessageSender,
+    pending_thread_unloads: &Mutex<HashSet<ThreadId>>,
+    thread_watch_manager: &ThreadWatchManager,
+    thread_id: ThreadId,
+) {
+    let removed = thread_manager.remove_thread(&thread_id).await.is_some();
+    if !removed {
+        info!("thread {thread_id} was already removed before teardown finalized");
+    }
+    thread_watch_manager
+        .remove_thread(&thread_id.to_string())
+        .await;
+    if removed {
+        let notification = ThreadClosedNotification {
+            thread_id: thread_id.to_string(),
+        };
+        outgoing
+            .send_server_notification(ServerNotification::ThreadClosed(notification))
+            .await;
+    }
+    pending_thread_unloads.lock().await.remove(&thread_id);
 }
 
 pub(super) async fn unload_thread_without_subscribers(
@@ -419,32 +487,37 @@ pub(super) async fn unload_thread_without_subscribers(
     tokio::spawn(async move {
         match wait_for_thread_shutdown(&thread).await {
             ThreadShutdownResult::Complete => {
-                if thread_manager.remove_thread(&thread_id).await.is_none() {
-                    info!("thread {thread_id} was already removed before teardown finalized");
-                    thread_watch_manager
-                        .remove_thread(&thread_id.to_string())
-                        .await;
-                    pending_thread_unloads.lock().await.remove(&thread_id);
-                    return;
-                }
-                thread_watch_manager
-                    .remove_thread(&thread_id.to_string())
-                    .await;
-                let notification = ThreadClosedNotification {
-                    thread_id: thread_id.to_string(),
-                };
-                outgoing
-                    .send_server_notification(ServerNotification::ThreadClosed(notification))
-                    .await;
-                pending_thread_unloads.lock().await.remove(&thread_id);
+                finalize_idle_thread_unload(
+                    thread_manager.as_ref(),
+                    outgoing.as_ref(),
+                    pending_thread_unloads.as_ref(),
+                    &thread_watch_manager,
+                    thread_id,
+                )
+                .await;
             }
             ThreadShutdownResult::SubmitFailed => {
                 pending_thread_unloads.lock().await.remove(&thread_id);
                 warn!("failed to submit Shutdown to thread {thread_id}");
             }
             ThreadShutdownResult::TimedOut => {
-                pending_thread_unloads.lock().await.remove(&thread_id);
-                warn!("thread {thread_id} shutdown timed out; leaving thread loaded");
+                warn!(
+                    "thread {thread_id} shutdown timed out; keeping it fenced until the agent loop terminates"
+                );
+                #[cfg(debug_assertions)]
+                tokio::time::sleep(Duration::from_millis(
+                    THREAD_DRAINING_DELAY_MS_FOR_TESTS.load(Ordering::Relaxed),
+                ))
+                .await;
+                thread.wait_until_terminated().await;
+                finalize_idle_thread_unload(
+                    thread_manager.as_ref(),
+                    outgoing.as_ref(),
+                    pending_thread_unloads.as_ref(),
+                    &thread_watch_manager,
+                    thread_id,
+                )
+                .await;
             }
         }
     });
@@ -626,15 +699,10 @@ pub(super) async fn handle_pending_thread_resume_request(
 
     {
         let pending_thread_unloads = pending_thread_unloads.lock().await;
-        if pending_thread_unloads.contains(&conversation_id) {
+        if pending_thread_unloads.contains(&conversation_id) || conversation.is_closing() {
             drop(pending_thread_unloads);
             outgoing
-                .send_error(
-                    request_id,
-                    invalid_request(format!(
-                        "thread {conversation_id} is closing; retry thread/resume after the thread is closed"
-                    )),
-                )
+                .send_error(request_id, thread_draining_error(conversation_id))
                 .await;
             return;
         }
